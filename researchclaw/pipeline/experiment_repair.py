@@ -118,11 +118,28 @@ def build_repair_prompt(
     sections: list[str] = []
 
     sections.append("# EXPERIMENT REPAIR TASK\n")
-    sections.append(
-        "The previous experiment run had failures. Your job is to fix "
-        "the specific issues identified below. Do NOT rewrite from scratch — "
-        "fix ONLY the identified problems.\n"
+
+    # Detect whether the current experiment code is effectively empty.
+    # "Fix in-place" is impossible on empty code — switch to from-scratch mode.
+    _main_src = original_code.get("main.py", "")
+    _effective_lines = sum(
+        1 for ln in _main_src.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
     )
+    _code_is_empty = not _main_src.strip() or _effective_lines < 10
+
+    if _code_is_empty:
+        sections.append(
+            "The current main.py is empty or has no meaningful code. "
+            "You MUST write a complete implementation from scratch — "
+            "do NOT try to fix what isn't there.\n"
+        )
+    else:
+        sections.append(
+            "The previous experiment run had failures. Your job is to fix "
+            "the specific issues identified below. Do NOT rewrite from scratch — "
+            "fix ONLY the identified problems.\n"
+        )
 
     # Diagnosis section
     sections.append(diagnosis.to_repair_prompt())
@@ -155,7 +172,22 @@ def build_repair_prompt(
             sections.append(f"- {d.description}")
 
     # Original code
-    sections.append("\n## CURRENT CODE (fix in-place)\n")
+    sections.append("\n## CURRENT CODE (fix in-place)\n" if not _code_is_empty else "\n## WRITE FROM SCRATCH\n")
+    if _code_is_empty:
+        # Extract topic and metric from experiment plan if available
+        _topic = (experiment_plan or {}).get("topic", "the research topic described above")
+        _metric = (experiment_plan or {}).get("metrics", ["primary_metric"])[0] if isinstance((experiment_plan or {}).get("metrics"), list) else "primary_metric"
+        sections.append(
+            f"The main.py is empty. Write a complete experiment that:\n"
+            f"1. Implements a working simulation/experiment for: {_topic}\n"
+            f"2. Compares at least 2 conditions/methods\n"
+            f"3. Uses only CPU-friendly libraries: numpy, scipy, sklearn\n"
+            f"4. Generates synthetic data (no downloads)\n"
+            f"5. Prints at least one metric line: `condition=NAME {_metric}: VALUE`\n"
+            f"6. Has `if __name__ == '__main__':` guard\n"
+            f"7. Completes within {time_budget_sec} seconds\n\n"
+            f"The current (empty) files are:\n"
+        )
     for filename, content in sorted(original_code.items()):
         # Truncate very long files
         if len(content) > 5000:

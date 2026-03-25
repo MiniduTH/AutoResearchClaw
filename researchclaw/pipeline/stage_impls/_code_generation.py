@@ -761,6 +761,114 @@ def _execute_code_generation(
                     fname, _m,
                 )
 
+    # --- FIX: Detect empty or trivially minimal main.py and force regeneration ---
+    def _count_effective_lines(src: str) -> int:
+        """Count non-blank, non-comment, non-import lines."""
+        count = 0
+        for ln in src.splitlines():
+            stripped = ln.strip()
+            if stripped and not stripped.startswith("#") and not stripped.startswith("import ") and not stripped.startswith("from "):
+                count += 1
+        return count
+
+    _main_code = files.get("main.py", "")
+    _effective = _count_effective_lines(_main_code)
+    if not _main_code.strip() or _effective < 15:
+        logger.warning(
+            "Stage 10: main.py is empty or trivially short (%d effective lines) "
+            "— forcing full regeneration with explicit prompt.",
+            _effective,
+        )
+        if llm is not None:
+            _regen_force_prompt = (
+                f"Write a COMPLETE, fully runnable Python experiment for this research topic:\n\n"
+                f"TOPIC: {config.research.topic}\n\n"
+                f"EXPERIMENT PLAN:\n{exp_plan}\n\n"
+                f"{pkg_hint}\n{compute_budget}\n\n"
+                f"REQUIREMENTS (ALL MUST BE MET):\n"
+                f"1. main.py must be a standalone executable script (> 50 lines of real code).\n"
+                f"2. Use `if __name__ == '__main__':` to call the main function.\n"
+                f"3. The experiment MUST print at least one metric line to stdout:\n"
+                f"   e.g. `print(f'{metric}: {{value:.4f}}')`\n"
+                f"4. Implement at least 2 conditions/methods and compare them.\n"
+                f"5. Use only CPU-friendly standard libraries: numpy, scipy, sklearn.\n"
+                f"6. No external data downloads — generate synthetic data or use sklearn datasets.\n"
+                f"7. Implement a real experiment for the stated topic (NOT a generic template).\n\n"
+                f"Return the code in ```filename:main.py``` format."
+            )
+            try:
+                _regen_resp = _chat_with_prompt(
+                    llm,
+                    _pm.system("code_generation"),
+                    _regen_force_prompt,
+                    max_tokens=_code_max_tokens,
+                )
+                _regen_files = _extract_multi_file_blocks(_regen_resp.content)
+                if not _regen_files:
+                    _single = _extract_code_block(_regen_resp.content)
+                    if _single.strip():
+                        _regen_files = {"main.py": _single}
+                if _regen_files and "main.py" in _regen_files:
+                    _new_main = _regen_files["main.py"]
+                    if _count_effective_lines(_new_main) >= 15:
+                        files.update(_regen_files)
+                        logger.info(
+                            "Stage 10: Empty-main.py regeneration succeeded "
+                            "(%d effective lines).",
+                            _count_effective_lines(_new_main),
+                        )
+                    else:
+                        logger.warning(
+                            "Stage 10: Regenerated main.py still too short — using fallback."
+                        )
+                        files["main.py"] = files.get("main.py", "")
+                else:
+                    logger.warning(
+                        "Stage 10: Regeneration produced no main.py — keeping existing."
+                    )
+            except Exception as _regen_exc:
+                logger.warning("Stage 10: Force regeneration failed: %s", _regen_exc)
+
+        # Final safety net: if still empty, use the fallback experiment
+        if not files.get("main.py", "").strip():
+            logger.warning(
+                "Stage 10: main.py still empty after regeneration — injecting fallback experiment."
+            )
+            files["main.py"] = (
+                "import numpy as np\n"
+                "\n"
+                "np.random.seed(42)\n"
+                "\n"
+                "# Fallback experiment: compare lightweight classifiers on synthetic data.\n"
+                "# Generated because LLM code generation failed to produce valid code.\n"
+                "from sklearn.datasets import make_classification\n"
+                "from sklearn.model_selection import cross_val_score\n"
+                "from sklearn.linear_model import LogisticRegression\n"
+                "from sklearn.tree import DecisionTreeClassifier\n"
+                "from sklearn.ensemble import RandomForestClassifier\n"
+                "\n"
+                "X, y = make_classification(n_samples=500, n_features=20, random_state=42)\n"
+                "\n"
+                "conditions = {\n"
+                "    'logistic_regression': LogisticRegression(max_iter=500),\n"
+                "    'decision_tree': DecisionTreeClassifier(max_depth=5),\n"
+                "    'random_forest': RandomForestClassifier(n_estimators=50, max_depth=5),\n"
+                "}\n"
+                "\n"
+                "results = {}\n"
+                "for cond_name, model in conditions.items():\n"
+                "    scores = cross_val_score(model, X, y, cv=3, scoring='accuracy')\n"
+                "    mean_score = float(np.mean(scores))\n"
+                "    results[cond_name] = mean_score\n"
+                f"    print(f'condition={{cond_name}} {metric}: {{mean_score:.6f}}')\n"
+                "\n"
+                "best = max(results, key=results.get)\n"
+                f"print(f'{metric}: {{results[best]:.6f}}')\n"
+                "\n"
+                "if __name__ == '__main__':\n"
+                "    pass  # already executed above\n"
+            )
+
     # --- Write experiment directory ---
     exp_dir = stage_dir / "experiment"
     exp_dir.mkdir(parents=True, exist_ok=True)

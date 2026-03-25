@@ -129,6 +129,41 @@ def _execute_experiment_run(
 
     runs_dir = stage_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Guard: detect empty/trivial experiment code before wasting a sandbox run.
+    # An empty main.py exits in milliseconds and produces no metrics — fail fast.
+    _code_effective = sum(
+        1 for ln in code_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    )
+    if not code_text.strip() or _code_effective < 5:
+        logger.error(
+            "Stage 12: main.py is empty or has only %d effective lines — "
+            "skipping sandbox run. Fix Stage 10 (code_generation) first.",
+            _code_effective,
+        )
+        (runs_dir / "run-1.json").write_text(
+            json.dumps({
+                "run_id": "run-1",
+                "task_id": "sandbox-main",
+                "status": "failed",
+                "metrics": {},
+                "elapsed_sec": 0.0,
+                "stdout": "",
+                "stderr": "Stage 12 aborted: main.py was empty or trivially short.",
+                "timed_out": False,
+                "completed_at": _utcnow_iso(),
+            }, indent=2),
+            encoding="utf-8",
+        )
+        return StageResult(
+            stage=Stage.EXPERIMENT_RUN,
+            status=StageStatus.FAILED,
+            artifacts=("runs/",),
+            evidence_refs=("stage-12/runs/",),
+            error="Experiment code is empty — code generation must be fixed first.",
+        )
+
     mode = config.experiment.mode
     if mode in ("sandbox", "docker"):
         # P7: Auto-install missing dependencies before subprocess sandbox

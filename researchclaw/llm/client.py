@@ -2,6 +2,7 @@
 
 Features:
   - Model fallback chain (gpt-5.2 → gpt-5.1 → gpt-4.1 → gpt-4o)
+  - Gemini REST API fallback (Ollama → primary chain → Gemini)
   - Auto-detect max_tokens vs max_completion_tokens per model
   - Cloudflare User-Agent bypass
   - Exponential backoff retry with jitter
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -85,6 +87,132 @@ class LLMConfig:
     # MetaClaw bridge: fallback URL if primary (proxy) is unreachable
     fallback_url: str = ""
     fallback_api_key: str = ""
+    # Gemini fallback: used when all OpenAI-compatible models fail
+    gemini_api_key: str = ""
+    gemini_fallback_model: str = "gemini-2.5-flash"
+
+
+class GeminiTextAdapter:
+    """Calls Gemini REST API for text generation — stdlib only, no SDK required.
+
+    Used as the final fallback when all OpenAI-compatible models fail:
+        Ollama → primary chain → Gemini
+    """
+
+    _GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        timeout_sec: int = 300,
+        max_retries: int = 3,
+        retry_base_delay: float = 2.0,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._timeout = timeout_sec
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 4096,
+        temperature: float = 0.7,
+    ) -> "LLMResponse":
+        """Send a chat to Gemini's generateContent endpoint with retry."""
+        # Guard against URL injection via model name
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", self._model):
+            raise ValueError(f"Invalid Gemini model name: {self._model!r}")
+
+        # Convert OpenAI-style messages to Gemini format
+        contents: list[dict[str, Any]] = []
+        system_text: str | None = None
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                system_text = content
+            elif role == "assistant":
+                contents.append({"role": "model", "parts": [{"text": content}]})
+            else:
+                contents.append({"role": "user", "parts": [{"text": content}]})
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": max_tokens,
+                "temperature": max(0.0, min(temperature, 2.0)),
+            },
+        }
+        if system_text:
+            payload["system_instruction"] = {"parts": [{"text": system_text}]}
+
+        url = f"{self._GEMINI_BASE}/{self._model}:generateContent"
+        data = json.dumps(payload).encode("utf-8")
+
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries):
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self._api_key,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+                break  # success
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code in (429, 500, 502, 503, 504):
+                    import random
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    delay += random.uniform(0, delay * 0.3)
+                    logger.info(
+                        "Gemini retry %d/%d (HTTP %d), waiting %.1fs",
+                        attempt + 1, self._max_retries, exc.code, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except (urllib.error.URLError, OSError) as exc:
+                last_error = exc
+                if attempt < self._max_retries - 1:
+                    time.sleep(self._retry_base_delay * (2 ** attempt))
+                    continue
+                raise
+        else:
+            raise RuntimeError(
+                f"Gemini call failed after {self._max_retries} retries. "
+                f"Last error: {last_error}"
+            ) from last_error
+
+        candidates = result.get("candidates", [])
+        if not candidates:
+            raise ValueError(
+                f"Gemini returned no candidates. Response: {result}"
+            )
+
+        content_text = ""
+        for part in candidates[0].get("content", {}).get("parts", []):
+            if "text" in part:
+                content_text += part["text"]
+
+        usage = result.get("usageMetadata", {})
+        return LLMResponse(
+            content=content_text,
+            model=self._model,
+            prompt_tokens=usage.get("promptTokenCount", 0),
+            completion_tokens=usage.get("candidatesTokenCount", 0),
+            total_tokens=usage.get("totalTokenCount", 0),
+            finish_reason=candidates[0].get("finishReason", ""),
+            raw=result,
+        )
 
 
 class LLMClient:
@@ -94,6 +222,18 @@ class LLMClient:
         self.config = config
         self._model_chain = [config.primary_model] + list(config.fallback_models)
         self._anthropic = None  # Will be set by from_rc_config if needed
+        # Gemini fallback adapter — initialised in from_rc_config if key present
+        self._gemini: GeminiTextAdapter | None = (
+            GeminiTextAdapter(
+                api_key=config.gemini_api_key,
+                model=config.gemini_fallback_model or "gemini-2.5-flash",
+                timeout_sec=config.timeout_sec,
+                max_retries=config.max_retries,
+                retry_base_delay=config.retry_base_delay,
+            )
+            if config.gemini_api_key
+            else None
+        )
 
     @staticmethod
     def _normalize_wire_api(wire_api: str) -> str:
@@ -159,6 +299,11 @@ class LLMClient:
             fallback_models=list(rc_config.llm.fallback_models or []),
             fallback_url=fallback_url,
             fallback_api_key=fallback_api_key,
+            gemini_api_key=getattr(rc_config.llm, "gemini_api_key", "")
+                or os.environ.get("GEMINI_API_KEY", "")
+                or os.environ.get("GOOGLE_API_KEY", ""),
+            gemini_fallback_model=getattr(rc_config.llm, "gemini_fallback_model", "")
+                or "gemini-2.5-flash",
         )
         client = cls(config)
 
@@ -230,6 +375,35 @@ class LLMClient:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Model %s failed: %s. Trying next.", m, exc)
                 last_error = exc
+
+        # All OpenAI-compatible models exhausted — try Gemini as final fallback
+        if self._gemini is not None:
+            logger.warning(
+                "All primary models failed (%s). Falling back to Gemini (%s).",
+                last_error,
+                self.config.gemini_fallback_model,
+            )
+            try:
+                resp = self._gemini.chat(messages, max_tokens=max_tok, temperature=temp)
+                if strip_thinking:
+                    from researchclaw.utils.thinking_tags import strip_thinking_tags
+                    resp = LLMResponse(
+                        content=strip_thinking_tags(resp.content),
+                        model=resp.model,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        total_tokens=resp.total_tokens,
+                        finish_reason=resp.finish_reason,
+                        truncated=resp.truncated,
+                        raw=resp.raw,
+                    )
+                return resp
+            except Exception as gemini_exc:  # noqa: BLE001
+                logger.error("Gemini fallback also failed: %s", gemini_exc)
+                raise RuntimeError(
+                    f"All models failed (including Gemini fallback). "
+                    f"Primary error: {last_error}. Gemini error: {gemini_exc}"
+                ) from gemini_exc
 
         raise RuntimeError(
             f"All models failed. Last error: {last_error}"

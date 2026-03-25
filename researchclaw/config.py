@@ -198,6 +198,9 @@ class LlmConfig:
     s2_api_key: str = ""
     notes: str = ""
     acp: AcpConfig = field(default_factory=AcpConfig)
+    # Gemini fallback: used when the primary provider is unavailable
+    gemini_api_key: str = ""   # or set GEMINI_API_KEY / GOOGLE_API_KEY env var
+    gemini_fallback_model: str = "gemini-2.5-flash"
 
 
 @dataclass(frozen=True)
@@ -889,9 +892,13 @@ def validate_config(
     warnings: list[str] = []
 
     llm_provider = _get_by_path(data, "llm.provider")
+    llm_api_key_direct = _get_by_path(data, "llm.api_key")
     for key in REQUIRED_FIELDS:
         # ACP provider doesn't need base_url or api_key_env
         if llm_provider == "acp" and key in ("llm.base_url", "llm.api_key_env"):
+            continue
+        # api_key_env is optional when api_key is set directly
+        if key == "llm.api_key_env" and not _is_blank(llm_api_key_direct):
             continue
         value = _get_by_path(data, key)
         if _is_blank(value):
@@ -973,6 +980,8 @@ def _parse_llm_config(data: dict[str, Any]) -> LlmConfig:
             session_name=acp_data.get("session_name", "researchclaw"),
             timeout_sec=int(acp_data.get("timeout_sec", 1800)),
         ),
+        gemini_api_key=data.get("gemini_api_key", ""),
+        gemini_fallback_model=data.get("gemini_fallback_model", "gemini-2.5-flash"),
     )
 
 

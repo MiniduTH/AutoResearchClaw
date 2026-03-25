@@ -209,6 +209,16 @@ class RendererAgent(BaseAgent):
                 output_dir=output_dir,
                 figure_id=figure_id,
             )
+            # If Docker failed (e.g. image not found — _use_docker now False),
+            # retry immediately with local execution as fallback.
+            if proc_result["error"] and not self._use_docker:
+                self.logger.info(
+                    "Renderer: Docker failed for %s — retrying locally.", figure_id
+                )
+                proc_result = self._execute_local(
+                    script_path=script_path,
+                    output_dir=output_dir,
+                )
         else:
             proc_result = self._execute_local(
                 script_path=script_path,
@@ -350,6 +360,16 @@ class RendererAgent(BaseAgent):
 
         if proc.returncode != 0:
             stderr = proc.stderr[:2000] if proc.stderr else "Unknown error"
+            # Exit code 125 means Docker could not find/pull the image.
+            # Disable Docker mode immediately and return a clear error so the
+            # caller can fall back to local execution without retrying Docker.
+            if proc.returncode == 125:
+                self._use_docker = False
+                logger.warning(
+                    "RendererAgent: Docker image '%s' not found (exit 125). "
+                    "Disabling Docker sandbox and falling back to local execution.",
+                    self._docker_image,
+                )
             return {"error": f"Docker script failed (exit {proc.returncode}): {stderr}"}
 
         return {"error": ""}
