@@ -166,6 +166,39 @@ def _execute_experiment_run(
 
     mode = config.experiment.mode
     if mode in ("sandbox", "docker"):
+        # Pre-flight: detect GPU-only code on a CPU-only machine before running
+        _hw = _load_hardware_profile(run_dir)
+        _hw_tier = (_hw or {}).get("tier", "unknown")
+        if _hw_tier == "cpu_only" and mode == "sandbox":
+            _gpu_imports = (
+                "torch.cuda", ".to('cuda')", '.to("cuda")',
+                "device='cuda'", 'device="cuda"',
+                "nvidia-smi", "torch.device('cuda')", 'torch.device("cuda")',
+            )
+            _code_for_check = code_text
+            _needs_gpu = any(tok in _code_for_check for tok in _gpu_imports)
+            if _needs_gpu:
+                import os as _os
+                from pathlib import Path as _PathCheck
+                _modal_avail = (
+                    bool(_os.environ.get("MODAL_TOKEN_ID") or _os.environ.get("MODAL_TOKEN_SECRET"))
+                    or (_PathCheck.home() / ".modal.toml").exists()
+                    or bool(getattr(getattr(config, "llm", None), "modal_serve_url", ""))
+                )
+                if _modal_avail:
+                    logger.warning(
+                        "Stage 12: Experiment code uses GPU (CUDA) but no local GPU detected. "
+                        "Modal GPU backend is configured — deploy a vLLM/experiment endpoint and "
+                        "set experiment.mode='ssh_remote' or experiment.modal_serve_url to run "
+                        "this experiment on Modal. Proceeding with local CPU sandbox (may fail)."
+                    )
+                else:
+                    logger.warning(
+                        "Stage 12: Experiment code uses GPU (CUDA) but no local GPU and no "
+                        "remote GPU backend configured. The experiment will likely fail. "
+                        "Configure Modal (modal setup) or set experiment.mode='docker' with "
+                        "a GPU-enabled container."
+                    )
         # P7: Auto-install missing dependencies before subprocess sandbox
         if mode == "sandbox":
             _all_code = code_text

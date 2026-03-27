@@ -175,6 +175,7 @@ class FigureOrchestrator(AgentOrchestrator):
                 llm,
                 gemini_api_key=cfg.gemini_api_key or None,
                 model=cfg.gemini_model,
+                groq_api_key=cfg.groq_api_key or None,
             )
 
         self._integrator = IntegratorAgent(llm)

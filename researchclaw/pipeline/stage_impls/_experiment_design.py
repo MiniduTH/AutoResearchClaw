@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,16 @@ from researchclaw.pipeline._helpers import (
     _safe_json_loads,
     _utcnow_iso,
 )
+
+
+def _is_modal_configured_for_experiment(config: "RCConfig") -> bool:
+    """Return True if Modal GPU backend is available for experiment execution."""
+    llm = config.llm
+    if llm.modal_token_id or llm.modal_token_secret or llm.modal_serve_url:
+        return True
+    if os.environ.get("MODAL_TOKEN_ID") or os.environ.get("MODAL_TOKEN_SECRET"):
+        return True
+    return (Path.home() / ".modal.toml").exists()
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
@@ -118,11 +129,33 @@ def _execute_experiment_design(
         except Exception:  # noqa: BLE001
             pass
         # Improvement A: Compute hardware profile + per-condition budget
-        _hw_profile_str = (
-            "- GPU: NVIDIA RTX 6000 Ada (49140 MB VRAM)\n"
-            "- GPU count: 1\n"
-            "- CPU: shared server"
-        )
+        # Read the ACTUAL hardware profile saved by Stage 01 — never hardcode a GPU.
+        _hw_raw = _load_hardware_profile(run_dir)
+        _hw_tier = (_hw_raw or {}).get("tier", "cpu_only")
+        _modal_avail = _is_modal_configured_for_experiment(config)
+        if _hw_raw and _hw_raw.get("has_gpu"):
+            _hw_profile_str = (
+                f"- GPU: {_hw_raw['gpu_name']} ({_hw_raw.get('gpu_type', 'cuda')}, "
+                f"{_hw_raw.get('vram_mb', '?')} MB VRAM)\n"
+                f"- GPU count: 1\n"
+                f"- CPU: local server"
+            )
+        elif _modal_avail:
+            _hw_profile_str = (
+                "- GPU: NONE locally — experiments run on Modal remote GPU "
+                "(A10G/A100/H100 on-demand via modal.com)\n"
+                "- CPU: local (LLM inference only)\n"
+                "IMPORTANT: You MAY design GPU experiments (PyTorch/CUDA). "
+                "They will execute on Modal, not locally."
+            )
+        else:
+            _hw_profile_str = (
+                "- GPU: NONE — CPU only (no local GPU, no remote GPU backend)\n"
+                "- CPU: local server\n"
+                "IMPORTANT: Design CPU-only experiments. Use numpy, sklearn, scipy, pandas. "
+                "Do NOT use torch.cuda, GPUs, or any deep learning that requires CUDA. "
+                "Lightweight PyTorch on CPU is acceptable for small models (<100K params)."
+            )
         _per_condition_sec = int(config.experiment.time_budget_sec * 0.7 / 6)
         _tier1 = "CIFAR-10, CIFAR-100, MNIST, FashionMNIST, STL-10, SVHN"
 
@@ -195,29 +228,121 @@ def _execute_experiment_design(
                 resp.content[:200],
                 raw_yaml[:200] if raw_yaml else "<empty>",
             )
-            # BUG-12: Retry with a stricter, shorter prompt
+            # Retry with a strict YAML-only prompt, escalating through the full
+            # provider fallback chain: primary LLM → Gemini → Groq → Modal.
+            # This ensures we never reach the static fallback plan as long as
+            # at least one cloud provider is configured and reachable.
             if llm is not None:
-                logger.info("Stage 09: Retrying with strict YAML-only prompt...")
-                _retry_prompt = (
+                _strict_system = "You output ONLY valid YAML. Nothing else. No markdown fences, no prose, no comments."
+                _strict_prompt = (
                     "Output ONLY valid YAML. No prose, no markdown fences, no explanation.\n"
                     f"Topic: {config.research.topic}\n"
                     "Required keys: baselines, proposed_methods, ablations, "
                     "datasets, metrics, objectives, risks, compute_budget.\n"
-                    "Each key maps to a list of strings."
+                    "Each key maps to a list of strings. Example:\n"
+                    "baselines:\n  - baseline_a\n  - baseline_b\n"
+                    "proposed_methods:\n  - method_a\n"
+                    "ablations:\n  - ablation_a\n"
+                    "datasets:\n  - dataset_a\n"
+                    "metrics:\n  - accuracy\n"
+                    "objectives:\n  - objective_a\n"
+                    "risks:\n  - risk_a\n"
+                    "compute_budget:\n  max_gpu: 1\n  max_hours: 4\n"
                 )
-                _retry_resp = _chat_with_prompt(
-                    llm,
-                    "You output ONLY valid YAML. Nothing else.",
-                    _retry_prompt,
-                    max_tokens=4096,
-                )
+                _strict_msgs = [
+                    {"role": "system", "content": _strict_system},
+                    {"role": "user", "content": _strict_prompt},
+                ]
+
+                def _parse_yaml_response(text: str) -> dict | None:
+                    """Try all extraction strategies and return a dict or None."""
+                    # Strategy 1: extract fenced block
+                    _block = _extract_yaml_block(text)
+                    try:
+                        _p = yaml.safe_load(_block)
+                        if isinstance(_p, dict):
+                            return _p
+                    except yaml.YAMLError:
+                        pass
+                    # Strategy 2: parse raw response
+                    try:
+                        _p = yaml.safe_load(text)
+                        if isinstance(_p, dict):
+                            return _p
+                    except yaml.YAMLError:
+                        pass
+                    return None
+
+                # 1. Retry with primary LLM
+                logger.info("Stage 09: Retrying with strict YAML-only prompt (primary LLM)...")
                 try:
-                    _retry_parsed = yaml.safe_load(_retry_resp.content)
-                    if isinstance(_retry_parsed, dict):
-                        plan = _retry_parsed
-                        logger.info("Stage 09: Strict YAML retry succeeded.")
-                except yaml.YAMLError:
-                    pass
+                    _r = _chat_with_prompt(llm, _strict_system, _strict_prompt, max_tokens=2048)
+                    _p = _parse_yaml_response(_r.content)
+                    if isinstance(_p, dict):
+                        plan = _p
+                        logger.info("Stage 09: Primary LLM strict-YAML retry succeeded.")
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning("Stage 09: Primary LLM strict-YAML retry failed: %s", _e)
+
+                # 2. Gemini fallback
+                if plan is None and getattr(llm, "_gemini", None) is not None:
+                    logger.info(
+                        "Stage 09: Primary LLM could not produce YAML. "
+                        "Retrying with Gemini (%s)...",
+                        llm.config.gemini_fallback_model,
+                    )
+                    try:
+                        _r = llm._gemini.chat(_strict_msgs, max_tokens=2048, temperature=0.2)
+                        _p = _parse_yaml_response(_r.content)
+                        if isinstance(_p, dict):
+                            plan = _p
+                            logger.info("Stage 09: Gemini YAML retry succeeded (model=%s).", _r.model)
+                        else:
+                            logger.warning(
+                                "Stage 09: Gemini returned non-YAML content (len=%d).", len(_r.content)
+                            )
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("Stage 09: Gemini YAML retry failed: %s", _e)
+
+                # 3. Groq fallback
+                if plan is None and getattr(llm, "_groq", None) is not None:
+                    logger.info(
+                        "Stage 09: Gemini could not produce YAML. "
+                        "Retrying with Groq (%s)...",
+                        llm.config.groq_fallback_model,
+                    )
+                    try:
+                        _r = llm._groq.chat(_strict_msgs, max_tokens=2048, temperature=0.2)
+                        _p = _parse_yaml_response(_r.content)
+                        if isinstance(_p, dict):
+                            plan = _p
+                            logger.info("Stage 09: Groq YAML retry succeeded (model=%s).", _r.model)
+                        else:
+                            logger.warning(
+                                "Stage 09: Groq returned non-YAML content (len=%d).", len(_r.content)
+                            )
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("Stage 09: Groq YAML retry failed: %s", _e)
+
+                # 4. Modal GPU fallback
+                if plan is None and getattr(llm, "_modal", None) is not None:
+                    logger.info(
+                        "Stage 09: Groq could not produce YAML. "
+                        "Retrying with Modal GPU (%s)...",
+                        llm.config.modal_fallback_model,
+                    )
+                    try:
+                        _r = llm._modal.chat(_strict_msgs, max_tokens=2048, temperature=0.2)
+                        _p = _parse_yaml_response(_r.content)
+                        if isinstance(_p, dict):
+                            plan = _p
+                            logger.info("Stage 09: Modal GPU YAML retry succeeded (model=%s).", _r.model)
+                        else:
+                            logger.warning(
+                                "Stage 09: Modal GPU returned non-YAML content (len=%d).", len(_r.content)
+                            )
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning("Stage 09: Modal GPU YAML retry failed: %s", _e)
 
     # BUG-12: Fallback 4 — extract method/baseline names from Stage 8 hypotheses
     if plan is None:

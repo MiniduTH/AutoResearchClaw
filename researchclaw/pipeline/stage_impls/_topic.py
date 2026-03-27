@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,30 @@ from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
 logger = logging.getLogger(__name__)
+
+
+def _is_modal_configured(config: "RCConfig") -> bool:
+    """Return True if a Modal GPU backend is available for remote experiment execution.
+
+    Checks (in order):
+    1. modal_token_id / modal_token_secret set in config or env vars
+    2. ~/.modal.toml exists (written by ``modal setup`` / ``modal token set``)
+    3. modal_serve_url set in config
+    """
+    llm = config.llm
+    # Config-level credentials
+    if llm.modal_token_id or llm.modal_token_secret:
+        return True
+    if llm.modal_serve_url:
+        return True
+    # Environment variables set by `modal token set`
+    if os.environ.get("MODAL_TOKEN_ID") or os.environ.get("MODAL_TOKEN_SECRET"):
+        return True
+    # ~/.modal.toml written by `modal setup`
+    modal_toml = Path.home() / ".modal.toml"
+    if modal_toml.exists():
+        return True
+    return False
 
 
 def _execute_topic_init(
@@ -89,19 +114,27 @@ Investigate the topic with emphasis on reproducible methods and measurable outco
     (stage_dir / "hardware_profile.json").write_text(
         json.dumps(hw.to_dict(), indent=2), encoding="utf-8"
     )
-    if hw.warning:
+
+    # Check if Modal GPU backend is available — if so, suppress local-GPU warning
+    _modal_available = _is_modal_configured(config)
+    if hw.warning and not _modal_available:
         logger.warning("Hardware advisory: %s", hw.warning)
+    elif hw.warning and _modal_available:
+        logger.info(
+            "No local GPU detected, but Modal remote GPU backend is configured — "
+            "GPU experiments will run on Modal (on-demand A10G/A100/H100)."
+        )
     else:
         logger.info("Hardware detected: %s (%s, %s MB VRAM)", hw.gpu_name, hw.gpu_type, hw.vram_mb)
 
     # --- Optionally ensure PyTorch is available ---
-    if hw.has_gpu and config.experiment.mode == "sandbox":
+    if (hw.has_gpu or _modal_available) and config.experiment.mode == "sandbox":
         torch_ok = ensure_torch_available(config.experiment.sandbox.python_path, hw.gpu_type)
         if torch_ok:
             logger.info("PyTorch is available for sandbox experiments")
         else:
             logger.warning("PyTorch could not be installed; sandbox will use CPU-only packages")
-    elif hw.has_gpu and config.experiment.mode == "docker":
+    elif (hw.has_gpu or _modal_available) and config.experiment.mode == "docker":
         logger.info("Docker sandbox: PyTorch pre-installed in container image")
 
     return StageResult(

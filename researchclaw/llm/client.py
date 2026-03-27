@@ -3,6 +3,7 @@
 Features:
   - Model fallback chain (gpt-5.2 → gpt-5.1 → gpt-4.1 → gpt-4o)
   - Gemini REST API fallback (Ollama → primary chain → Gemini)
+  - Groq API fallback (fires on Gemini 429/quota errors or when Gemini unavailable)
   - Auto-detect max_tokens vs max_completion_tokens per model
   - Cloudflare User-Agent bypass
   - Exponential backoff retry with jitter
@@ -90,6 +91,143 @@ class LLMConfig:
     # Gemini fallback: used when all OpenAI-compatible models fail
     gemini_api_key: str = ""
     gemini_fallback_model: str = "gemini-2.5-flash"
+    # Groq fallback: used when Gemini is unavailable or hits quota limits
+    # Compatible with OpenAI API format — https://api.groq.com/openai/v1
+    groq_api_key: str = ""
+    groq_fallback_model: str = "llama-3.3-70b-versatile"
+    # Modal GPU fallback: fires when Ollama/Gemini/Groq all fail
+    # Requires a deployed Modal vLLM serve app — see docs/modal-gpu-setup.md
+    # Auth: MODAL_TOKEN_ID + MODAL_TOKEN_SECRET (Basic auth)
+    modal_token_id: str = ""
+    modal_token_secret: str = ""
+    modal_serve_url: str = ""  # e.g. https://WORKSPACE--vllm-serve.modal.run/v1
+    modal_fallback_model: str = "meta-llama/Llama-3.3-70B-Instruct"
+
+
+class ModalTextAdapter:
+    """Calls a Modal-deployed vLLM serve endpoint for GPU-intensive inference.
+
+    Modal provides on-demand GPU compute (A10G, A100, H100) via Python.
+    Deploy a vLLM serve app and point ``modal_serve_url`` at it:
+        https://modal.com/docs/examples/vllm_inference
+
+    This adapter is the *last-resort fallback* in the chain:
+        Ollama → primary chain → Gemini → Groq → Modal (GPU)
+
+    Auth: MODAL_TOKEN_ID + MODAL_TOKEN_SECRET as HTTP Basic auth.
+    The deployed endpoint must be OpenAI-compatible (/v1/chat/completions).
+    """
+
+    def __init__(
+        self,
+        serve_url: str,
+        token_id: str = "",
+        token_secret: str = "",
+        model: str = "meta-llama/Llama-3.3-70B-Instruct",
+        timeout_sec: int = 600,
+        max_retries: int = 3,
+        retry_base_delay: float = 2.0,
+    ) -> None:
+        self._serve_url = serve_url.rstrip("/")
+        self._token_id = token_id
+        self._token_secret = token_secret
+        self._model = model
+        self._timeout = timeout_sec
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
+
+    def _auth_header(self) -> str:
+        """Build Authorization header — Basic for token auth, empty otherwise."""
+        if self._token_id and self._token_secret:
+            import base64
+            creds = base64.b64encode(
+                f"{self._token_id}:{self._token_secret}".encode()
+            ).decode()
+            return f"Basic {creds}"
+        if self._token_secret:
+            return f"Bearer {self._token_secret}"
+        return ""
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 4096,
+        temperature: float = 0.7,
+        json_mode: bool = False,
+    ) -> "LLMResponse":
+        """Call the Modal vLLM OpenAI-compatible endpoint with retry."""
+        body: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": max(0.0, min(temperature, 2.0)),
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+
+        url = f"{self._serve_url}/chat/completions"
+        payload = json.dumps(body).encode("utf-8")
+
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        auth = self._auth_header()
+        if auth:
+            headers["Authorization"] = auth
+
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries):
+            req = urllib.request.Request(
+                url, data=payload, headers=headers, method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code in (429, 500, 502, 503, 504):
+                    import random
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    delay += random.uniform(0, delay * 0.3)
+                    logger.info(
+                        "Modal retry %d/%d (HTTP %d), waiting %.1fs",
+                        attempt + 1, self._max_retries, exc.code, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except (urllib.error.URLError, OSError) as exc:
+                last_error = exc
+                if attempt < self._max_retries - 1:
+                    time.sleep(self._retry_base_delay * (2 ** attempt))
+                    continue
+                raise
+        else:
+            raise RuntimeError(
+                f"Modal call failed after {self._max_retries} retries. "
+                f"Last error: {last_error}"
+            ) from last_error
+
+        if "error" in data and data["error"]:
+            err = data["error"]
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"Modal API error: {msg}")
+
+        if "choices" not in data or not data["choices"]:
+            raise ValueError(f"Modal: unexpected response structure: {data}")
+
+        choice = data["choices"][0]
+        usage = data.get("usage", {})
+        content = (choice.get("message") or {}).get("content") or ""
+        return LLMResponse(
+            content=content,
+            model=data.get("model", self._model),
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            total_tokens=usage.get("total_tokens", 0),
+            finish_reason=choice.get("finish_reason", ""),
+            truncated=(choice.get("finish_reason", "") == "length"),
+            raw=data,
+        )
 
 
 class GeminiTextAdapter:
@@ -215,6 +353,176 @@ class GeminiTextAdapter:
         )
 
 
+class GroqTextAdapter:
+    """Calls the Groq API for text generation — stdlib only, no SDK required.
+
+    Groq exposes an OpenAI-compatible endpoint at:
+        https://api.groq.com/openai/v1/chat/completions
+
+    Used as a fallback when:
+      - Gemini hits quota (HTTP 429) or is unavailable
+      - All primary models have failed
+    Fallback order: primary chain → Gemini → Groq
+    """
+
+    _GROQ_BASE = "https://api.groq.com/openai/v1"
+
+    # Groq models that are appropriate for general text tasks, ordered by preference.
+    _GROQ_TEXT_MODELS = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "moonshotai/kimi-k2-instruct-0905",
+        "qwen/qwen3-32b",
+    ]
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "llama-3.3-70b-versatile",
+        timeout_sec: int = 300,
+        max_retries: int = 3,
+        retry_base_delay: float = 2.0,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._timeout = timeout_sec
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 4096,
+        temperature: float = 0.7,
+        json_mode: bool = False,
+    ) -> "LLMResponse":
+        """Send a chat request to the Groq API with retry and model fallback."""
+        # Try the configured model first, then fall back through the standard list.
+        models_to_try = [self._model] + [
+            m for m in self._GROQ_TEXT_MODELS if m != self._model
+        ]
+
+        last_error: Exception | None = None
+        for model in models_to_try:
+            try:
+                return self._call_groq(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                )
+            except urllib.error.HTTPError as exc:
+                # 429 = rate limited on this model — try the next one
+                if exc.code == 429:
+                    logger.warning(
+                        "Groq model %s rate-limited (429) — trying next model", model
+                    )
+                    last_error = exc
+                    continue
+                # 400 / 404 on a specific model — try next
+                if exc.code in (400, 404):
+                    logger.warning(
+                        "Groq model %s unavailable (HTTP %d) — trying next model",
+                        model, exc.code,
+                    )
+                    last_error = exc
+                    continue
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                continue
+
+        raise RuntimeError(
+            f"Groq: all models failed. Last error: {last_error}"
+        ) from last_error
+
+    def _call_groq(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+        json_mode: bool,
+    ) -> "LLMResponse":
+        """Make one chat/completions call to Groq with exponential backoff retry."""
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": max(0.0, min(temperature, 2.0)),
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+
+        url = f"{self._GROQ_BASE}/chat/completions"
+        payload = json.dumps(body).encode("utf-8")
+
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries):
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {self._api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "python-httpx/0.27.0",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                if exc.code in (429, 500, 502, 503, 504):
+                    import random
+                    delay = self._retry_base_delay * (2 ** attempt)
+                    delay += random.uniform(0, delay * 0.3)
+                    logger.info(
+                        "Groq retry %d/%d for %s (HTTP %d), waiting %.1fs",
+                        attempt + 1, self._max_retries, model, exc.code, delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except (urllib.error.URLError, OSError) as exc:
+                last_error = exc
+                if attempt < self._max_retries - 1:
+                    time.sleep(self._retry_base_delay * (2 ** attempt))
+                    continue
+                raise
+        else:
+            raise RuntimeError(
+                f"Groq call failed after {self._max_retries} retries for {model}. "
+                f"Last error: {last_error}"
+            ) from last_error
+
+        if "error" in data and data["error"]:
+            err = data["error"]
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"Groq API error: {msg}")
+
+        if "choices" not in data or not data["choices"]:
+            raise ValueError(f"Groq: unexpected response structure: {data}")
+
+        choice = data["choices"][0]
+        usage = data.get("usage", {})
+        content = (choice.get("message") or {}).get("content") or ""
+        return LLMResponse(
+            content=content,
+            model=data.get("model", model),
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            total_tokens=usage.get("total_tokens", 0),
+            finish_reason=choice.get("finish_reason", ""),
+            truncated=(choice.get("finish_reason", "") == "length"),
+            raw=data,
+        )
+
+
 class LLMClient:
     """Stateless OpenAI-compatible chat completion client."""
 
@@ -232,6 +540,32 @@ class LLMClient:
                 retry_base_delay=config.retry_base_delay,
             )
             if config.gemini_api_key
+            else None
+        )
+        # Groq fallback adapter — fires when Gemini is rate-limited or unavailable
+        self._groq: GroqTextAdapter | None = (
+            GroqTextAdapter(
+                api_key=config.groq_api_key,
+                model=config.groq_fallback_model or "llama-3.3-70b-versatile",
+                timeout_sec=config.timeout_sec,
+                max_retries=config.max_retries,
+                retry_base_delay=config.retry_base_delay,
+            )
+            if config.groq_api_key
+            else None
+        )
+        # Modal GPU fallback — last resort when all other providers fail
+        self._modal: ModalTextAdapter | None = (
+            ModalTextAdapter(
+                serve_url=config.modal_serve_url,
+                token_id=config.modal_token_id,
+                token_secret=config.modal_token_secret,
+                model=config.modal_fallback_model or "meta-llama/Llama-3.3-70B-Instruct",
+                timeout_sec=config.timeout_sec,
+                max_retries=config.max_retries,
+                retry_base_delay=config.retry_base_delay,
+            )
+            if config.modal_serve_url
             else None
         )
 
@@ -304,6 +638,18 @@ class LLMClient:
                 or os.environ.get("GOOGLE_API_KEY", ""),
             gemini_fallback_model=getattr(rc_config.llm, "gemini_fallback_model", "")
                 or "gemini-2.5-flash",
+            groq_api_key=getattr(rc_config.llm, "groq_api_key", "")
+                or os.environ.get("GROQ_API_KEY", ""),
+            groq_fallback_model=getattr(rc_config.llm, "groq_fallback_model", "")
+                or "llama-3.3-70b-versatile",
+            modal_token_id=getattr(rc_config.llm, "modal_token_id", "")
+                or os.environ.get("MODAL_TOKEN_ID", ""),
+            modal_token_secret=getattr(rc_config.llm, "modal_token_secret", "")
+                or os.environ.get("MODAL_TOKEN_SECRET", ""),
+            modal_serve_url=getattr(rc_config.llm, "modal_serve_url", "")
+                or os.environ.get("MODAL_SERVE_URL", ""),
+            modal_fallback_model=getattr(rc_config.llm, "modal_fallback_model", "")
+                or "meta-llama/Llama-3.3-70B-Instruct",
         )
         client = cls(config)
 
@@ -376,7 +722,8 @@ class LLMClient:
                 logger.warning("Model %s failed: %s. Trying next.", m, exc)
                 last_error = exc
 
-        # All OpenAI-compatible models exhausted — try Gemini as final fallback
+        # All OpenAI-compatible models exhausted — try Gemini, then Groq
+        gemini_exc: Exception | None = None
         if self._gemini is not None:
             logger.warning(
                 "All primary models failed (%s). Falling back to Gemini (%s).",
@@ -398,12 +745,165 @@ class LLMClient:
                         raw=resp.raw,
                     )
                 return resp
-            except Exception as gemini_exc:  # noqa: BLE001
-                logger.error("Gemini fallback also failed: %s", gemini_exc)
+            except Exception as exc:  # noqa: BLE001
+                gemini_exc = exc
+                # Check for quota / rate-limit errors specifically
+                _is_quota = isinstance(exc, urllib.error.HTTPError) and exc.code == 429
+                _is_quota = _is_quota or any(
+                    kw in str(exc).lower()
+                    for kw in ("quota", "rate limit", "429", "exhausted", "billing")
+                )
+                if _is_quota:
+                    logger.warning(
+                        "Gemini quota/rate-limit error (%s) — trying Groq fallback.", exc
+                    )
+                else:
+                    logger.error("Gemini fallback failed: %s", exc)
+
+        # Groq fallback — fires when Gemini hits quota or is unavailable
+        if self._groq is not None and (gemini_exc is not None or self._gemini is None):
+            logger.warning(
+                "Falling back to Groq (%s). Gemini error: %s",
+                self.config.groq_fallback_model,
+                gemini_exc,
+            )
+            try:
+                resp = self._groq.chat(
+                    messages,
+                    max_tokens=max_tok,
+                    temperature=temp,
+                    json_mode=json_mode,
+                )
+                if strip_thinking:
+                    from researchclaw.utils.thinking_tags import strip_thinking_tags
+                    resp = LLMResponse(
+                        content=strip_thinking_tags(resp.content),
+                        model=resp.model,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        total_tokens=resp.total_tokens,
+                        finish_reason=resp.finish_reason,
+                        truncated=resp.truncated,
+                        raw=resp.raw,
+                    )
+                return resp
+            except Exception as groq_exc:  # noqa: BLE001
+                logger.error("Groq fallback also failed: %s", groq_exc)
+                # Try Modal GPU as final last-resort fallback
+                if self._modal is not None:
+                    logger.warning(
+                        "All CPU providers failed. Falling back to Modal GPU (%s).",
+                        self.config.modal_fallback_model,
+                    )
+                    try:
+                        resp = self._modal.chat(
+                            messages,
+                            max_tokens=max_tok,
+                            temperature=temp,
+                            json_mode=json_mode,
+                        )
+                        if strip_thinking:
+                            from researchclaw.utils.thinking_tags import strip_thinking_tags
+                            resp = LLMResponse(
+                                content=strip_thinking_tags(resp.content),
+                                model=resp.model,
+                                prompt_tokens=resp.prompt_tokens,
+                                completion_tokens=resp.completion_tokens,
+                                total_tokens=resp.total_tokens,
+                                finish_reason=resp.finish_reason,
+                                truncated=resp.truncated,
+                                raw=resp.raw,
+                            )
+                        return resp
+                    except Exception as modal_exc:  # noqa: BLE001
+                        logger.error("Modal GPU fallback also failed: %s", modal_exc)
+                        raise RuntimeError(
+                            f"All models failed (primary + Gemini + Groq + Modal GPU). "
+                            f"Primary error: {last_error}. "
+                            f"Gemini error: {gemini_exc}. "
+                            f"Groq error: {groq_exc}. "
+                            f"Modal error: {modal_exc}"
+                        ) from modal_exc
                 raise RuntimeError(
-                    f"All models failed (including Gemini fallback). "
-                    f"Primary error: {last_error}. Gemini error: {gemini_exc}"
-                ) from gemini_exc
+                    f"All models failed (primary + Gemini + Groq). "
+                    f"Primary error: {last_error}. "
+                    f"Gemini error: {gemini_exc}. "
+                    f"Groq error: {groq_exc}"
+                ) from groq_exc
+
+        # Modal GPU fallback — fires if Groq was not configured but Gemini failed
+        if self._modal is not None and gemini_exc is not None:
+            logger.warning(
+                "Gemini failed and Groq unavailable. Falling back to Modal GPU (%s).",
+                self.config.modal_fallback_model,
+            )
+            try:
+                resp = self._modal.chat(
+                    messages,
+                    max_tokens=max_tok,
+                    temperature=temp,
+                    json_mode=json_mode,
+                )
+                if strip_thinking:
+                    from researchclaw.utils.thinking_tags import strip_thinking_tags
+                    resp = LLMResponse(
+                        content=strip_thinking_tags(resp.content),
+                        model=resp.model,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        total_tokens=resp.total_tokens,
+                        finish_reason=resp.finish_reason,
+                        truncated=resp.truncated,
+                        raw=resp.raw,
+                    )
+                return resp
+            except Exception as modal_exc:  # noqa: BLE001
+                logger.error("Modal GPU fallback failed: %s", modal_exc)
+                raise RuntimeError(
+                    f"All models failed (primary + Gemini + Modal GPU). "
+                    f"Primary error: {last_error}. "
+                    f"Gemini error: {gemini_exc}. "
+                    f"Modal error: {modal_exc}"
+                ) from modal_exc
+
+        if gemini_exc is not None:
+            raise RuntimeError(
+                f"All models failed (including Gemini fallback). "
+                f"Primary error: {last_error}. Gemini error: {gemini_exc}"
+            ) from gemini_exc
+
+        # Modal GPU fallback — fires if neither Gemini nor Groq were configured
+        if self._modal is not None:
+            logger.warning(
+                "No cloud fallbacks configured. Using Modal GPU (%s).",
+                self.config.modal_fallback_model,
+            )
+            try:
+                resp = self._modal.chat(
+                    messages,
+                    max_tokens=max_tok,
+                    temperature=temp,
+                    json_mode=json_mode,
+                )
+                if strip_thinking:
+                    from researchclaw.utils.thinking_tags import strip_thinking_tags
+                    resp = LLMResponse(
+                        content=strip_thinking_tags(resp.content),
+                        model=resp.model,
+                        prompt_tokens=resp.prompt_tokens,
+                        completion_tokens=resp.completion_tokens,
+                        total_tokens=resp.total_tokens,
+                        finish_reason=resp.finish_reason,
+                        truncated=resp.truncated,
+                        raw=resp.raw,
+                    )
+                return resp
+            except Exception as modal_exc:  # noqa: BLE001
+                logger.error("Modal GPU fallback failed: %s", modal_exc)
+                raise RuntimeError(
+                    f"All models failed (primary + Modal GPU). "
+                    f"Primary error: {last_error}. Modal error: {modal_exc}"
+                ) from modal_exc
 
         raise RuntimeError(
             f"All models failed. Last error: {last_error}"

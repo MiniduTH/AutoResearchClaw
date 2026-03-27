@@ -32,6 +32,14 @@ PROVIDER_PRESETS = {
     "minimax": {
         "base_url": "https://api.minimax.io/v1",
     },
+    "groq": {
+        "base_url": "https://api.groq.com/openai/v1",
+    },
+    # Modal: base_url is the deployed serve endpoint URL (set via modal_serve_url)
+    # Not used as a primary provider — configured as GPU fallback via modal_* fields.
+    "modal": {
+        "base_url": None,  # Use user-provided modal_serve_url
+    },
     "openai-compatible": {
         "base_url": None,  # Use user-provided base_url
     },

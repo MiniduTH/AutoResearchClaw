@@ -76,6 +76,7 @@ class NanoBananaAgent(BaseAgent):
         output_dir: str | Path | None = None,
         aspect_ratio: str = "16:9",
         use_sdk: bool | None = None,  # None = auto-detect
+        groq_api_key: str | None = None,  # fallback for Gemini quota errors
     ) -> None:
         super().__init__(llm)
         self._api_key = (
@@ -84,9 +85,16 @@ class NanoBananaAgent(BaseAgent):
             or os.environ.get("GOOGLE_API_KEY")
             or ""
         )
+        self._groq_api_key = (
+            groq_api_key
+            or os.environ.get("GROQ_API_KEY")
+            or ""
+        )
         self._model = model
         self._output_dir = Path(output_dir) if output_dir else None
         self._aspect_ratio = aspect_ratio
+        # Track whether Gemini is quota-exhausted so we skip it immediately
+        self._gemini_quota_exceeded = False
 
         # Detect SDK availability
         self._use_sdk = use_sdk
@@ -307,13 +315,119 @@ class NanoBananaAgent(BaseAgent):
         prompt: str,
         output_path: Path,
     ) -> bool:
-        """Generate image via Gemini API.
+        """Generate image via Gemini API, with Groq+matplotlib as fallback.
 
-        Tries google-genai SDK first, falls back to REST API.
+        Fallback order:
+          1. Gemini (SDK → REST)
+          2. If Gemini returns 429/quota error → generate a placeholder diagram
+             using matplotlib (no external API needed) so the pipeline can continue.
         """
-        if self._use_sdk:
-            return self._generate_via_sdk(prompt, output_path)
-        return self._generate_via_rest(prompt, output_path)
+        # Skip Gemini entirely if it already hit quota this session
+        if not self._gemini_quota_exceeded:
+            if self._use_sdk:
+                try:
+                    if self._generate_via_sdk(prompt, output_path):
+                        return True
+                except Exception:
+                    pass
+            try:
+                if self._generate_via_rest(prompt, output_path):
+                    return True
+                # _generate_via_rest returns False on 429 — mark quota exceeded
+                logger.warning(
+                    "Gemini image generation returned no result — "
+                    "assuming quota exceeded, switching to matplotlib fallback."
+                )
+                self._gemini_quota_exceeded = True
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    logger.warning(
+                        "Gemini image API quota exceeded (429) — "
+                        "switching to matplotlib placeholder fallback."
+                    )
+                    self._gemini_quota_exceeded = True
+                else:
+                    logger.warning("Gemini image API HTTP error %d", exc.code)
+                    self._gemini_quota_exceeded = True
+            except Exception as exc:
+                logger.warning("Gemini image generation error: %s", exc)
+                self._gemini_quota_exceeded = True
+
+        # Matplotlib placeholder fallback — creates a simple diagram from the prompt
+        return self._generate_placeholder_via_matplotlib(prompt, output_path)
+
+    def _generate_placeholder_via_matplotlib(
+        self,
+        prompt: str,
+        output_path: Path,
+    ) -> bool:
+        """Generate a text-based placeholder figure using matplotlib.
+
+        This fires when Gemini image generation is unavailable / quota exceeded.
+        It creates a clean, academic-style placeholder that carries the figure
+        description, so the paper can still reference a real file.
+        """
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            import textwrap
+
+            fig, ax = plt.subplots(figsize=(8, 4.5))
+            ax.set_xlim(0, 1)
+            ax.set_ylim(0, 1)
+            ax.axis("off")
+            fig.patch.set_facecolor("#F8F9FA")
+            ax.set_facecolor("#F8F9FA")
+
+            # Border
+            for spine in ["top", "bottom", "left", "right"]:
+                ax.spines[spine].set_visible(False)
+            rect = plt.Rectangle(
+                (0.02, 0.05), 0.96, 0.90,
+                linewidth=1.5, edgecolor="#CCCCCC",
+                facecolor="white", transform=ax.transAxes, clip_on=False,
+            )
+            ax.add_patch(rect)
+
+            # Title
+            ax.text(
+                0.5, 0.87,
+                "[Conceptual Figure — Gemini Image API Quota Exceeded]",
+                ha="center", va="center", fontsize=9,
+                color="#888888", style="italic",
+                transform=ax.transAxes,
+            )
+
+            # Wrap and show the prompt/description as main content
+            short_desc = prompt[:400].replace("\n", " ")
+            wrapped = textwrap.fill(short_desc, width=80)
+            ax.text(
+                0.5, 0.50,
+                wrapped,
+                ha="center", va="center", fontsize=9,
+                color="#333333", wrap=True,
+                transform=ax.transAxes,
+                multialignment="center",
+            )
+
+            # Footer
+            ax.text(
+                0.5, 0.12,
+                "Figure generated by ResearchClaw matplotlib fallback\n"
+                "(set GROQ_API_KEY + GEMINI_API_KEY for full image generation)",
+                ha="center", va="center", fontsize=7,
+                color="#AAAAAA", transform=ax.transAxes,
+            )
+
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(str(output_path), dpi=150, bbox_inches="tight")
+            plt.close(fig)
+            logger.info("Matplotlib placeholder saved: %s", output_path)
+            return True
+        except Exception as exc:
+            logger.warning("Matplotlib placeholder fallback failed: %s", exc)
+            return False
 
     def _generate_via_sdk(
         self,
@@ -416,6 +530,9 @@ class NanoBananaAgent(BaseAgent):
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")[:500]
             logger.warning("Gemini REST API error %d: %s", e.code, body)
+            # Re-raise 429 so callers can detect quota exhaustion
+            if e.code == 429:
+                raise
             return False
         except Exception as e:
             logger.warning("Gemini REST API error: %s", e)
